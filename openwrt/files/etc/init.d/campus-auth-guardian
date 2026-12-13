@@ -41,7 +41,8 @@ reload_service() {
 	# 发信号无从谈起；而重启能同时覆盖「配置变了」和「该起来了」两种情况。
 	# 进程启动时会重新读配置并立刻检测一次网络，代价很小。
 	#
-	# 手动重载配置仍可用：kill -HUP $(cat /var/run/campus-auth-guardian.pid)
+	# 启停变更（enabled 0/1 切换）请走 /etc/init.d/campus-auth-guardian reload；
+	# 手动 kill -HUP 仅用于热重载非开关参数（避免触发 procd respawn 重拉）。
 	stop
 	start
 }

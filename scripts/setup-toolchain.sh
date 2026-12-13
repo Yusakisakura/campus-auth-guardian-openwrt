@@ -71,4 +71,4 @@ echo ">>> 验证"
 rustc --version
 rustup target list --installed | grep musl || true
 echo
-echo "接下来：scripts/build-ipk.sh"
+echo "接下来：bash scripts/build-all.sh --arch aarch64_cortex-a53"

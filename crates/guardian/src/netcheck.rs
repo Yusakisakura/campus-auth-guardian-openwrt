@@ -45,6 +45,24 @@ fn looks_like_portal(body: &str) -> bool {
     MARKERS.iter().any(|m| body.contains(m))
 }
 
+/// 判断 3xx 重定向是否仅为同主机的 HTTP → HTTPS 升级（非门户劫持）。
+///
+/// 必须先排除门户特征，且要求默认 HTTPS 端口（443）、主机名相同、路径与查询串一致，
+/// 避免把同域 HTTPS 登录门户误判为已联网。
+fn is_https_upgrade(req_url: &str, location: &str) -> bool {
+    let loc = location.trim();
+    if looks_like_portal(loc) {
+        return false;
+    }
+    let Some((Scheme::Http, req_host, _, req_path)) = http::parse_url(req_url) else {
+        return false;
+    };
+    let Some((Scheme::Https, loc_host, loc_port, loc_path)) = http::parse_url(loc) else {
+        return false;
+    };
+    loc_port == 443 && req_host.eq_ignore_ascii_case(&loc_host) && req_path == loc_path
+}
+
 /// 检测网络状态。
 ///
 /// 语义与上游一致：**DNS 失败单独成一类**（`DnsPending`），因为刚认证成功、
@@ -52,9 +70,12 @@ fn looks_like_portal(body: &str) -> bool {
 pub fn check(url: &str, timeout: Duration) -> NetStatus {
     match http::get(url, timeout) {
         Ok(resp) => {
-            // 3xx 带 Location = 被重定向到门户
+            // 3xx 带 Location：排除同主机的 HTTP→HTTPS 正常升级，其余视为被劫持到门户
             if (300..400).contains(&resp.status) {
                 if let Some(loc) = resp.header("location") {
+                    if is_https_upgrade(url, loc) {
+                        return NetStatus::Connected;
+                    }
                     return NetStatus::CaptivePortal {
                         redirect: loc.to_string(),
                     };
@@ -162,6 +183,77 @@ mod tests {
     fn check_url_supported_accepts_http() {
         assert!(check_url_supported("http://www.baidu.com").is_ok());
         assert!(check_url_supported("not a url").is_err());
+    }
+
+    #[test]
+    fn https_upgrade_is_not_captive_portal() {
+        assert!(is_https_upgrade("http://www.baidu.com", "https://www.baidu.com/"));
+        assert!(is_https_upgrade(
+            "http://WWW.BAIDU.COM/generate_204",
+            "https://www.baidu.com/generate_204"
+        ));
+        // 跳转到不同路径、非 443 端口、不同主机或带门户特征的链接，均不能放行
+        assert!(!is_https_upgrade("http://WWW.BAIDU.COM/x", "https://www.baidu.com/y"));
+        assert!(!is_https_upgrade("http://www.baidu.com/", "https://www.baidu.com:8443/"));
+        assert!(!is_https_upgrade(
+            "http://www.baidu.com/",
+            "https://www.baidu.com/eportal/login?wlanuserip=10.1.2.3"
+        ));
+        assert!(!is_https_upgrade("http://www.baidu.com", "https://10.0.0.1/eportal"));
+        assert!(!is_https_upgrade("http://www.baidu.com", "http://10.0.0.1/a79.htm"));
+        assert!(!is_https_upgrade("http://www.baidu.com", "http://www.baidu.com/login"));
+    }
+
+    #[test]
+    fn check_distinguishes_https_upgrade_and_portal_redirect() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let spawn = |reply: &'static [u8]| -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 512];
+                    while req.len() < 8192 {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                req.extend_from_slice(&buf[..n]);
+                                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = s.write_all(reply);
+                }
+            });
+            (port, h)
+        };
+
+        let (p1, h1) = spawn(b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(
+            check(&format!("http://127.0.0.1:{p1}/"), Duration::from_secs(2)),
+            NetStatus::Connected
+        );
+        let _ = h1.join();
+
+        let (p2, h2) = spawn(b"HTTP/1.1 302 Found\r\nLocation: http://10.0.0.1/a79.htm?wlanuserip=10.1.2.3\r\nContent-Length: 0\r\n\r\n");
+        assert!(matches!(
+            check(&format!("http://127.0.0.1:{p2}/"), Duration::from_secs(2)),
+            NetStatus::CaptivePortal { ref redirect } if redirect.contains("10.0.0.1")
+        ));
+        let _ = h2.join();
+
+        let (p3, h3) = spawn(b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/eportal/login?wlanuserip=10.1.2.3\r\nContent-Length: 0\r\n\r\n");
+        assert!(matches!(
+            check(&format!("http://127.0.0.1:{p3}/"), Duration::from_secs(2)),
+            NetStatus::CaptivePortal { ref redirect } if redirect.contains("eportal")
+        ));
+        let _ = h3.join();
     }
 
     #[test]

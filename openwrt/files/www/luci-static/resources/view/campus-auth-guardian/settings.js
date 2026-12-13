@@ -22,7 +22,7 @@ return view.extend({
 		s.anonymous = true;
 
 		o = s.option(form.Flag, 'enabled', _('启用守护'),
-			_('关闭后进程仍在运行并检测网络，但不会发起认证。'));
+			_('关闭后会停止守护进程，不再检测网络或发起认证。'));
 		o.rmempty = false;
 		o.default = '1';
 
@@ -33,8 +33,8 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'check_url', _('连通性检测地址'),
-			_('用来判断网络是否已连通。建议填一个稳定、响应小的地址。'));
-		o.placeholder = 'http://www.baidu.com';
+			_('用来判断网络是否已连通。建议填稳定、无响应体的 HTTP 204 端点。'));
+		o.placeholder = 'http://connect.rom.miui.com/generate_204';
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'check_interval', _('检测间隔'),
@@ -68,7 +68,7 @@ return view.extend({
 		s.anonymous = true;
 
 		o = s.option(form.Value, 'wan_iface', _('WAN 接口名'),
-			_('仅用于 IP 探测的兜底路径和「WAN 上线触发重认证」。' +
+			_('OpenWrt 逻辑接口名，用于「WAN 上线触发重认证」。' +
 			  '主路径是询问内核通往门户的源 IP，不依赖这个值。'));
 		o.placeholder = 'wan';
 

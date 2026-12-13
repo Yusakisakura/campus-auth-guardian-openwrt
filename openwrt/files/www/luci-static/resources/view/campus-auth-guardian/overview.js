@@ -2,7 +2,6 @@
 'require view';
 'require poll';
 'require rpc';
-'require uci';
 'require ui';
 'require dom';
 
@@ -85,14 +84,11 @@ function tsToString(ts) {
 
 return view.extend({
 	load: function() {
-		return Promise.all([
-			callStatus(),
-			uci.load('campus-auth-guardian')
-		]);
+		return callStatus();
 	},
 
-	render: function(data) {
-		var st = data[0] || {};
+	render: function(st) {
+		st = st || {};
 		var self = this;
 
 		this.daemonNode  = E('div');
@@ -140,15 +136,15 @@ return view.extend({
 	update: function(st) {
 		var running = st.running === true;
 		var enabled = st.enabled === true;
-		var state   = st.state || (running ? 'monitoring' : 'stopped');
+		var state   = running ? (st.state || 'monitoring') : 'stopped';
 		var stLabel = STATE_TEXT[state] || [ state, 'warning' ];
 
 		/* ── 守护进程 ── */
 		var daemonRows = [
 			[ '进程状态', running ? badge('运行中', 'success') : badge('未运行', 'danger') ],
-			[ '自启动',   enabled ? badge('已启用', 'success') : badge('已停用', 'warning') ],
+			[ '守护开关', enabled ? badge('已启用', 'success') : badge('已停用', 'warning') ],
 			[ '当前状态', badge(stLabel[0], stLabel[1]) ],
-			[ '下次检测', '%d 秒后'.format(st.next_check_secs || 0) ],
+			[ '下次检测', running ? '%d 秒后'.format(st.next_check_secs || 0) : '—' ],
 			[ '连续失败', String(st.consecutive_failures || 0) ],
 			[ '版本',     st.version || '—' ]
 		];
@@ -214,7 +210,11 @@ return view.extend({
 	handleAuth: function() {
 		var self = this;
 		return callAuth().then(function(res) {
-			ui.addNotification(null, E('p', {}, [ (res && res.msg) || '已触发认证' ]));
+			var ok = !res || res.ok !== false;
+			var fallback = (res && res.kind === 'success') ? '认证成功' :
+			               (res && res.kind === 'already_online') ? '已在线，无需认证' :
+			               ok ? '已触发认证' : '认证失败';
+			ui.addNotification(null, E('p', {}, [ (res && res.msg) || fallback ]), ok ? 'info' : 'error');
 			return new Promise(function(resolve) { setTimeout(resolve, 4000); });
 		}).then(function() {
 			return callStatus();

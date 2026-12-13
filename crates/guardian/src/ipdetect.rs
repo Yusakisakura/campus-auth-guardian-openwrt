@@ -97,22 +97,12 @@ pub fn ip_score(ip: &str) -> u8 {
     }
 }
 
-/// 兜底路径：枚举网卡挑一个最像样的地址。
+/// 兜底路径：枚举网卡按网段打分挑一个最像样的地址。
 ///
-/// `wan_iface` 非空时优先取该接口的地址（这是路由器上最可靠的兜底）。
-pub fn detect_local_ip(wan_iface: Option<&str>) -> Option<String> {
-    let adapters = list_adapters();
-
-    if let Some(name) = wan_iface {
-        if let Some(a) = adapters
-            .iter()
-            .find(|a| a.name == name && is_usable_ipv4(&a.ip))
-        {
-            return Some(a.ip.clone());
-        }
-    }
-
-    adapters
+/// 保留 `_wan_iface` 参数以兼容既有公开函数签名，但不再拿 UCI 逻辑接口名（如 `wan`）
+/// 去匹配 `getifaddrs()` 返回的 Linux 内核设备名（如 `eth0`/`eth0.2`）。
+pub fn detect_local_ip(_wan_iface: Option<&str>) -> Option<String> {
+    list_adapters()
         .into_iter()
         .filter(|a| is_usable_ipv4(&a.ip))
         .max_by_key(|a| ip_score(&a.ip))
@@ -260,14 +250,11 @@ mod tests {
     }
 
     #[test]
-    fn detect_local_ip_prefers_named_interface() {
-        // 不假设具体网卡存在，只要求不 panic 且结果（若有）可用
-        let r = detect_local_ip(Some("definitely-not-a-real-iface"));
-        if let Some(ip) = r {
+    fn detect_local_ip_returns_usable_when_present() {
+        if let Some(ip) = detect_local_ip(Some("definitely-not-a-real-iface")) {
             assert!(is_usable_ipv4(&ip));
         }
-        let r = detect_local_ip(None);
-        if let Some(ip) = r {
+        if let Some(ip) = detect_local_ip(None) {
             assert!(is_usable_ipv4(&ip));
         }
     }

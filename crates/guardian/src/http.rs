@@ -148,8 +148,9 @@ pub fn get(url: &str, timeout: Duration) -> Result<Response, Error> {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    let host_header = format_host_header(&host, port);
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         user_agent()
     );
     stream
@@ -250,6 +251,14 @@ fn parse_content_length(head: &[u8]) -> Option<usize> {
     })
 }
 
+fn format_host_header(host: &str, port: u16) -> String {
+    if port == 80 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn user_agent() -> String {
     format!("CampusAuthGuardian/{}", env!("CARGO_PKG_VERSION"))
 }
@@ -259,6 +268,7 @@ fn get_https(url: &str, timeout: Duration) -> Result<Response, Error> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(timeout)
         .timeout(timeout)
+        .redirects(0)
         .build();
     match agent.get(url).call() {
         Ok(resp) => {
@@ -288,7 +298,19 @@ fn get_https(url: &str, timeout: Duration) -> Result<Response, Error> {
                 body,
             })
         }
-        Err(e) => Err(Error::Io(e.to_string())),
+        Err(ureq::Error::Transport(t)) => {
+            // ureq::Transport::to_string() 会把完整请求 URL（可能含明文密码）拼进错误文本；
+            // 仅保留错误类别与底层消息，避免凭据泄露到日志或 status.json。
+            let detail = match t.message() {
+                Some(m) => format!("{:?}: {m}", t.kind()),
+                None => format!("{:?}", t.kind()),
+            };
+            match t.kind() {
+                ureq::ErrorKind::Dns => Err(Error::Dns(detail)),
+                ureq::ErrorKind::ConnectionFailed => Err(Error::Connect(detail)),
+                _ => Err(Error::Io(detail)),
+            }
+        }
     }
 }
 
@@ -434,6 +456,63 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert!(resp.body.contains("hi"));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn host_header_includes_non_default_port() {
+        assert_eq!(format_host_header("10.0.0.1", 80), "10.0.0.1");
+        assert_eq!(format_host_header("10.0.0.1", 801), "10.0.0.1:801");
+
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 512];
+                while req.len() < 8192 {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&chunk[..n]);
+                            if find_head_end(&req).is_some() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
+                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+
+        let resp = get(&format!("http://127.0.0.1:{port}/test"), Duration::from_secs(2)).unwrap();
+        assert_eq!(resp.status, 204);
+        let raw_req = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = handle.join();
+        assert!(
+            raw_req.contains(&format!("Host: 127.0.0.1:{port}\r\n")),
+            "非 80 端口请求应携带端口号 Host 头，实得:\n{raw_req}"
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn https_transport_error_never_leaks_url_password() {
+        let secret = "SuperSecretTlsPass987";
+        let url = format!(
+            "https://127.0.0.1:1/eportal/portal/login?user_account=1&user_password={secret}&wlan_user_ip=10.0.0.2"
+        );
+        let err = get(&url, Duration::from_millis(500)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(secret),
+            "HTTPS 传输错误不得包含明文密码: {msg}"
+        );
     }
 
     #[test]

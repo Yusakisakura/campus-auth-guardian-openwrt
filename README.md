@@ -15,7 +15,7 @@
 - **WAN 上线即认证** — DHCP 拿到地址后立刻动手，不必等退避计时
 - **LuCI 界面** — 状态 / 设置 / 日志 / 手动操作，装完就能用
 - **多架构支持** — aarch64 / x86_64 / armv7，覆盖主流路由器和软路由
-- **双格式发布** — `.ipk`（opkg，OpenWrt 21.02 ~ 23.05）和 `.apk`（apk，OpenWrt 24.10+）
+- **双格式发布** — `.ipk`（opkg，OpenWrt 21.02 ~ 24.10 等）和 `.apk`（apk，OpenWrt 25.12+ 或启用 apk 的衍生固件）
 - **纯静态 musl 二进制**（~500KB）— 不依赖固件 libc，跨版本兼容
 - **零 C 依赖** — 默认构建不需要 C 交叉工具链，`rustup target add` 即可
 
@@ -33,11 +33,11 @@
 从 [Releases](https://github.com/Yusakisakura/campus-auth-guardian-openwrt/releases) 下载对应架构的包，传到路由器安装：
 
 ```sh
-# OpenWrt 21.02 ~ 23.05（opkg）
+# opkg 固件（如 OpenWrt 21.02 ~ 24.10）
 scp campus-auth-guardian_*.ipk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 "opkg install /tmp/campus-auth-guardian_*.ipk"
 
-# OpenWrt 24.10+（apk）
+# apk 固件（如 OpenWrt 25.12+ 或启用 apk 的衍生固件，请以路由器实际包管理器为准）
 scp campus-auth-guardian_*.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 "apk add --allow-untrusted /tmp/campus-auth-guardian_*.apk"
 ```
@@ -106,10 +106,11 @@ logread | grep campus-auth | tail -30
 ## 自己编译
 
 ```sh
-# WSL / Linux（需要 rustup）
-sh scripts/build-all.sh              # 编译所有架构 + ipk/apk 双格式
-sh scripts/build-all.sh --no-build   # 跳过编译，用已有二进制打包
-sh scripts/build-all.sh --arch x86_64  # 只打一个架构
+# WSL / Linux（需要 bash 和 rustup；打包 .apk 需要 root 或免密 sudo）
+bash scripts/build-all.sh              # 编译所有架构 + ipk/apk 双格式
+bash scripts/build-all.sh --ipk-only   # 仅打 .ipk（无需 root/sudo）
+bash scripts/build-all.sh --no-build   # 跳过编译，用已有二进制打包
+bash scripts/build-all.sh --arch x86_64  # 只打一个架构
 ```
 
 不需要 OpenWrt SDK，也不需要 C 交叉工具链。

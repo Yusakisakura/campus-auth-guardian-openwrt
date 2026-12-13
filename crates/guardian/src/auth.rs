@@ -176,7 +176,7 @@ fn authenticate_inner(cfg: &Config, ac: Option<(&str, &str, &str)>) -> AuthOutco
 /// 1. `fixed_ip` —— 用户显式指定，永远最高优先级
 /// 2. **内核选出的、通往门户的源 IP** —— 路由器上这就是门户看到的那个地址，最权威
 /// 3. 门户在重定向里报的会话 IP —— 交叉验证；多 WAN 或门户会话过期时可能才是对的
-/// 4. 兜底：按接口名 / 网段打分枚举（[`ipdetect::detect_local_ip`]）
+/// 4. 兜底：按网段打分枚举（[`ipdetect::detect_local_ip`]）
 ///
 /// 顺序与上游不同（上游把门户报的 IP 放第一）。路由器上内核的答案总是最新的，
 /// 而门户报的 IP 可能来自 DHCP 换址之前的旧会话，所以内核优先。
@@ -251,7 +251,9 @@ fn authenticate_with_ip(cfg: &Config, ip: &str, ac: (&str, &str)) -> AuthOutcome
                 other => other,
             }
         }
-        Err(e) => AuthOutcome::NetworkError { msg: e.to_string() },
+        Err(e) => AuthOutcome::NetworkError {
+            msg: redact_password(&e.to_string()),
+        },
     }
 }
 

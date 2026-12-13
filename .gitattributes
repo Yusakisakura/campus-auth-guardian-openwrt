@@ -1,0 +1,3 @@
+*.sh text eol=lf
+openwrt/** text eol=lf
+Cargo.toml text eol=lf
