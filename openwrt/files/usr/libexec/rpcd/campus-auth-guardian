@@ -38,19 +38,31 @@ daemon_alive() {
 	kill -0 "$pid" 2>/dev/null
 }
 
+uci_enabled() {
+	local val
+	val=$(uci -q get "$NAME.main.enabled")
+	case "$val" in
+		0|false|no|off|disabled) echo 0 ;;
+		*) echo 1 ;;
+	esac
+}
+
 do_status() {
-	local alive=0
+	local alive=0 enabled
 	daemon_alive && alive=1
+	enabled=$(uci_enabled)
 
 	if [ -r "$STATUS_FILE" ]; then
-		# 原样转发文件内容，只补一个 running 字段
+		# 原样转发文件内容，并覆盖实时的 running 与 UCI enabled 字段
 		json_init
 		json_load "$(cat "$STATUS_FILE" 2>/dev/null)"
 		json_add_boolean "running" "$alive"
+		json_add_boolean "enabled" "$enabled"
 		json_dump
 	else
 		json_init
 		json_add_boolean "running" "$alive"
+		json_add_boolean "enabled" "$enabled"
 		json_dump
 	fi
 }
@@ -71,9 +83,14 @@ do_auth() {
 	# 守护进程没在跑，退回一次性认证
 	res=$("$PROG" auth --json 2>/dev/null)
 	if [ -n "$res" ]; then
+		local kind="" ok=0
 		json_init
 		json_load "$res"
-		json_add_boolean "ok" 1
+		json_get_var kind "kind"
+		case "$kind" in
+			success|already_online) ok=1 ;;
+		esac
+		json_add_boolean "ok" "$ok"
 		json_dump
 	else
 		json_init

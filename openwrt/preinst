@@ -1,6 +1,24 @@
 #!/bin/sh
-# 升级前备份用户配置（opkg 解压 data.tar.gz 会覆盖原文件）
+# 升级前安全备份用户配置（opkg/apk 解压时可能覆盖原文件）
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 CFG=/etc/config/campus-auth-guardian
-[ -f "$CFG" ] && cp "$CFG" "${CFG}.bak"
+STATE="${CFG}.bak.state"
+rm -f "$STATE"
+if [ -f "$CFG" ]; then
+    umask 077
+    TMP="${CFG}.bak.tmp"
+    rm -f "$TMP"
+    if cp "$CFG" "$TMP" && chmod 600 "$TMP" && mv -f "$TMP" "${CFG}.bak"; then
+        printf 'ok\n' > "$STATE" || {
+            rm -f "$TMP" "$STATE"
+            echo "campus-auth-guardian: 写入备份状态标记失败，中止安装" >&2
+            exit 1
+        }
+    else
+        rm -f "$TMP"
+        printf 'fail\n' > "$STATE" 2>/dev/null || true
+        echo "campus-auth-guardian: 备份配置失败，中止安装以防丢失配置" >&2
+        exit 1
+    fi
+fi
 exit 0

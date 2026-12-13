@@ -76,12 +76,12 @@ impl fmt::Display for Operator {
 /// 应用配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// 守护总开关。关闭时进程仍运行并检测连通性，但不发起认证。
+    /// 守护总开关。关闭后会停止守护进程，不再检测网络或发起认证。
     pub enabled: bool,
     pub auth_url: String,
     pub check_url: String,
     pub check_interval: Duration,
-    /// WAN 接口名。仅用于 [`crate::ipdetect::detect_local_ip`] 兜底；主路径是 UDP 探测。
+    /// WAN 的 OpenWrt 逻辑接口名（供 hotplug 监听 WAN 上线触发重认证）。
     pub wan_iface: Option<String>,
     /// 固定 IP；空 = 自动探测
     pub fixed_ip: Option<String>,
@@ -100,7 +100,7 @@ impl Default for Config {
             // 留空而非填占位地址。上游默认值是某校真实门户地址，照抄等于公开自己的学校；
             // 而随便填个假地址又会让未配置的机器拿它去认证。留空 + validate() 报错最诚实。
             auth_url: String::new(),
-            check_url: "http://www.baidu.com".into(),
+            check_url: "http://connect.rom.miui.com/generate_204".into(),
             check_interval: Duration::from_secs(30),
             wan_iface: Some("wan".into()),
             fixed_ip: None,

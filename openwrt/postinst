@@ -2,14 +2,33 @@
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 
 CFG=/etc/config/campus-auth-guardian
+STATE="${CFG}.bak.state"
+BAK_STATE=""
+[ -f "$STATE" ] && BAK_STATE=$(cat "$STATE" 2>/dev/null)
 
-# 恢复升级前的用户配置（preinst 备份的）
-if [ -f "${CFG}.bak" ]; then
-    mv "${CFG}.bak" "$CFG"
+# 若本次 preinst 明确备份失败（如 apk 未因 pre-upgrade 失败而中止安装），
+# 严禁误恢复历史 .bak、删除其他备份或启动服务。
+if [ "$BAK_STATE" = "fail" ]; then
+    echo "campus-auth-guardian: 检测到本次安装前备份失败，拒绝覆盖配置，请手工核查 ${CFG}" >&2
+    exit 1
 fi
 
-# 清除 opkg 可能生成的 conffile 备份
-rm -f "${CFG}-opkg"
+# 仅恢复本次 preinst 确认成功的配置备份
+if [ "$BAK_STATE" = "ok" ] && [ -f "${CFG}.bak" ]; then
+    mv -f "${CFG}.bak" "$CFG" || {
+        echo "campus-auth-guardian: 恢复配置失败，备份保留在 ${CFG}.bak" >&2
+        exit 1
+    }
+fi
+if [ -f "$CFG" ]; then
+    chown root:root "$CFG" && chmod 600 "$CFG" || {
+        echo "campus-auth-guardian: 设置配置文件属主或 0600 权限失败" >&2
+        exit 1
+    }
+fi
+
+# 确认恢复成功且权限正确后，再清理本次状态标记与 opkg conffile 备份
+rm -f "$STATE" "${CFG}-opkg"
 
 /etc/init.d/campus-auth-guardian enable
 # restart 对已运行的进程生效；首次安装时进程未运行，fallback 到 start

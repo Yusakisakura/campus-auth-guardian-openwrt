@@ -75,18 +75,7 @@ return view.extend({
 			return;
 		}
 
-		var formatted = lines.map(function(line) {
-			// 给时间戳和日志级别上色
-			return line
-				.replace(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/, '\x1b[36m$1\x1b[0m')
-				.replace(/(\[(INFO|WARN|ERROR)\])/, function(m, full, level) {
-					var color = level === 'ERROR' ? '\x1b[31m' :
-					            level === 'WARN'  ? '\x1b[33m' : '\x1b[32m';
-					return color + full + '\x1b[0m';
-				});
-		});
-
-		// 简单的 ANSI → HTML 转换
+		// 转义并高亮时间戳与日志级别
 		var html = lines.map(function(line) {
 			var esc = line.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 			// 高亮时间戳

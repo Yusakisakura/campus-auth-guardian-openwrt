@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use guardian::auth::{self, AuthOutcome};
 use guardian::config::Config;
-use guardian::guardian::{Guardian, STATUS_FILE};
+use guardian::guardian::{auth_outcome_json, net_status_json, Guardian, STATUS_FILE};
 use guardian::netcheck::{self, NetStatus};
 use guardian::{http, ipdetect};
 use serde_json::json;
@@ -98,7 +98,7 @@ fn cmd_auth(args: &Args) -> u8 {
     let outcome = auth::authenticate(&cfg);
 
     if args.json {
-        println!("{}", outcome_json(&outcome));
+        println!("{}", auth_outcome_json(&outcome));
     } else {
         match &outcome {
             AuthOutcome::Success => println!("认证成功"),
@@ -189,7 +189,7 @@ fn cmd_check(args: &Args) -> u8 {
     let status = netcheck::check(&cfg.check_url, Duration::from_secs(8));
 
     if args.json {
-        println!("{}", net_json(&status));
+        println!("{}", net_status_json(&status));
     } else {
         println!("检测地址: {}", cfg.check_url);
         match &status {
@@ -332,26 +332,6 @@ fn load_config(args: &Args) -> Result<Config, u8> {
             eprintln!("读取配置 {} 失败: {e}", args.config.display());
             Err(EXIT_USAGE)
         }
-    }
-}
-
-fn outcome_json(o: &AuthOutcome) -> serde_json::Value {
-    match o {
-        AuthOutcome::Success => json!({"kind": "success", "msg": ""}),
-        AuthOutcome::AlreadyOnline => json!({"kind": "already_online", "msg": ""}),
-        AuthOutcome::Failed { msg } => json!({"kind": "failed", "msg": msg}),
-        AuthOutcome::NetworkError { msg } => json!({"kind": "network_error", "msg": msg}),
-    }
-}
-
-fn net_json(s: &NetStatus) -> serde_json::Value {
-    match s {
-        NetStatus::Connected => json!({"kind": "connected"}),
-        NetStatus::CaptivePortal { redirect } => {
-            json!({"kind": "captive_portal", "redirect": redirect})
-        }
-        NetStatus::DnsPending => json!({"kind": "dns_pending"}),
-        NetStatus::Disconnected { reason } => json!({"kind": "disconnected", "reason": reason}),
     }
 }
 

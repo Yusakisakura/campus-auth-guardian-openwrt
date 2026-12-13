@@ -68,8 +68,6 @@ struct Snapshot {
 }
 
 struct Inner {
-    /// 守护是否生效。跟随配置里的 `enabled`。非信号驱动，无需 Arc。
-    running: AtomicBool,
     /// 以下三个由信号处理函数写入，因此必须是 `Arc<AtomicBool>`
     /// （`signal_hook::flag::register` 的签名要求）。
     manual_kick: Arc<AtomicBool>,
@@ -116,7 +114,7 @@ impl Inner {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "state": state.as_str(),
-            "enabled": self.running.load(Ordering::SeqCst),
+            "enabled": cfg.enabled,
             "wan_ip": wan_ip,
             "net": snap.net.as_ref().map(net_status_json),
             "last_auth": snap.last_auth.as_ref().map(auth_outcome_json),
@@ -137,7 +135,7 @@ impl Inner {
     }
 }
 
-fn net_status_json(s: &NetStatus) -> Value {
+pub fn net_status_json(s: &NetStatus) -> Value {
     match s {
         NetStatus::Connected => json!({"kind": "connected"}),
         NetStatus::CaptivePortal { redirect } => {
@@ -150,7 +148,7 @@ fn net_status_json(s: &NetStatus) -> Value {
     }
 }
 
-fn auth_outcome_json(o: &AuthOutcome) -> Value {
+pub fn auth_outcome_json(o: &AuthOutcome) -> Value {
     match o {
         AuthOutcome::Success => json!({"kind": "success", "msg": ""}),
         AuthOutcome::AlreadyOnline => json!({"kind": "already_online", "msg": ""}),
@@ -192,11 +190,11 @@ pub struct Guardian {
 impl Guardian {
     /// 创建守护器并启动工作线程。
     pub fn start(cfg: Config, cfg_path: PathBuf) -> std::io::Result<Self> {
+        let initial_shutdown = !cfg.enabled;
         let inner = Arc::new(Inner {
-            running: AtomicBool::new(cfg.enabled),
             manual_kick: Arc::new(AtomicBool::new(false)),
             reload: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(initial_shutdown)),
             state: Mutex::new(GuardianState::Monitoring),
             cfg: Mutex::new(cfg),
             cfg_path: Mutex::new(cfg_path),
@@ -229,7 +227,7 @@ impl Guardian {
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner.running.load(Ordering::SeqCst)
+        !self.inner.shutdown.load(Ordering::SeqCst)
     }
 
     pub fn state(&self) -> GuardianState {
@@ -266,18 +264,22 @@ impl Drop for Guardian {
 }
 
 fn register_signals(inner: &Arc<Inner>) -> std::io::Result<()> {
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
+    use signal_hook::consts::{SIGINT, SIGTERM};
     use signal_hook::flag;
 
     // 用旗标而不是回调：回调里做重活（读文件、认证）会违反信号安全约束
-    flag::register(SIGHUP, Arc::clone(&inner.reload))?;
-    flag::register(SIGUSR1, Arc::clone(&inner.manual_kick))?;
+    #[cfg(unix)]
+    {
+        use signal_hook::consts::{SIGHUP, SIGUSR1};
+        flag::register(SIGHUP, Arc::clone(&inner.reload))?;
+        flag::register(SIGUSR1, Arc::clone(&inner.manual_kick))?;
+    }
     flag::register(SIGTERM, Arc::clone(&inner.shutdown))?;
     flag::register(SIGINT, Arc::clone(&inner.shutdown))?;
     Ok(())
 }
 
-/// 从磁盘重读配置并应用。`enabled` 的变化会立刻生效（不必重启进程）。
+/// 从磁盘重读配置并应用。`enabled=0` 时触发退出，与 init.d 停服语义一致。
 fn reload_from_disk(inner: &Arc<Inner>) -> std::io::Result<()> {
     let path = inner
         .cfg_path
@@ -288,12 +290,13 @@ fn reload_from_disk(inner: &Arc<Inner>) -> std::io::Result<()> {
 
     let enabled = cfg.enabled;
     *inner.cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
-    inner.running.store(enabled, Ordering::SeqCst);
 
-    log_info!(
-        "配置已重载（守护{}）",
-        if enabled { "开启" } else { "关闭" }
-    );
+    if !enabled {
+        log_info!("配置已重载（enabled=0，退出守护进程）");
+        inner.shutdown.store(true, Ordering::SeqCst);
+    } else {
+        log_info!("配置已重载（守护开启）");
+    }
     Ok(())
 }
 
@@ -308,6 +311,9 @@ fn run_loop(inner: Arc<Inner>) {
             if let Err(e) = reload_from_disk(&inner) {
                 log_error!("重载配置失败: {e}");
             }
+            if inner.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             next_check = Instant::now(); // 配置可能改了检测地址，立刻复检
         }
 
@@ -318,7 +324,7 @@ fn run_loop(inner: Arc<Inner>) {
             let cached_ac = inner.snapshot().last_ac_params.clone();
             let ac_ref = cached_ac.as_ref().map(|(ip, name, p)| (ip.as_str(), name.as_str(), p.as_str()));
             let outcome = do_auth(&inner, ac_ref);
-            failures = if outcome.is_ok() { 0 } else { failures + 1 };
+            failures = next_failures(failures, outcome.is_ok());
             {
                 let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 apply_auth_outcome(&mut s, outcome);
@@ -332,21 +338,6 @@ fn run_loop(inner: Arc<Inner>) {
         // --- 周期检测 ---
         if Instant::now() >= next_check {
             let cfg = inner.cfg();
-
-            if !inner.running.load(Ordering::SeqCst) {
-                // 守护关闭：不发认证，但仍检测网络以驱动 UI 状态卡
-                let status = netcheck::check(&cfg.check_url, CHECK_TIMEOUT);
-                let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                s.net = Some(status);
-                s.last_net_ts = Some(now_secs());
-                s.next_check_secs = cfg.check_interval.as_secs();
-                drop(s);
-                inner.set_state(GuardianState::Stopped);
-                inner.write_status();
-                next_check = Instant::now() + cfg.check_interval;
-                sleep_interruptible(&inner, Duration::from_millis(500));
-                continue;
-            }
 
             let status = netcheck::check(&cfg.check_url, CHECK_TIMEOUT);
             let backoff;
@@ -370,15 +361,27 @@ fn run_loop(inner: Arc<Inner>) {
                         let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                         s.last_ac_params = Some((ac_ip.clone(), ac_name.clone(), portal_ip.clone()));
                     }
-                    failures = run_retry_burst(
+                    match run_retry_burst(
                         &inner,
                         Some((ac_ip.as_str(), ac_name.as_str(), portal_ip.as_str())),
-                    );
-                    backoff = backoff_delay(&cfg, failures);
+                    ) {
+                        BurstOutcome::Succeeded => {
+                            failures = 0;
+                            backoff = cfg.check_interval;
+                        }
+                        BurstOutcome::Failed => {
+                            failures = next_failures(failures, false);
+                            backoff = backoff_delay(&cfg, failures);
+                        }
+                        BurstOutcome::Interrupted => {
+                            // 收到 shutdown 或 reload，立刻回到主循环处理新配置/退出
+                            backoff = Duration::ZERO;
+                        }
+                    }
                 }
                 NetStatus::Disconnected { reason } => {
                     log_warn!("网络不可达: {reason}");
-                    failures += 1;
+                    failures = next_failures(failures, false);
                     backoff = backoff_delay(&cfg, failures);
                 }
             }
@@ -443,20 +446,42 @@ fn apply_auth_outcome(s: &mut Snapshot, outcome: AuthOutcome) {
     s.last_auth_ts = Some(now_secs());
 }
 
+/// 按本轮结果更新连续失败轮数：成功归零，失败累加（用于跨轮指数退避）。
+fn next_failures(prev: u32, ok: bool) -> u32 {
+    if ok {
+        0
+    } else {
+        prev.saturating_add(1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BurstOutcome {
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
 /// 一轮认证爆发：最多 `cfg.max_retries` 次，每次间隔 `retry_interval`。
-/// 返回仍剩余的连续失败数（0 = 成功）。
-fn run_retry_burst(inner: &Arc<Inner>, ac: Option<(&str, &str, &str)>) -> u32 {
+fn run_retry_burst(inner: &Arc<Inner>, ac: Option<(&str, &str, &str)>) -> BurstOutcome {
+    run_retry_burst_with(inner, || do_auth(inner, ac))
+}
+
+fn run_retry_burst_with(
+    inner: &Arc<Inner>,
+    mut attempt_auth: impl FnMut() -> AuthOutcome,
+) -> BurstOutcome {
     let cfg = inner.cfg();
     let mut last_outcome = None;
     for attempt in 1..=cfg.max_retries {
-        if !inner.running.load(Ordering::SeqCst) || inner.shutdown.load(Ordering::SeqCst) {
-            return 0;
+        if inner.shutdown.load(Ordering::SeqCst) || inner.reload.load(Ordering::SeqCst) {
+            return BurstOutcome::Interrupted;
         }
-        let outcome = do_auth(inner, ac);
+        let outcome = attempt_auth();
         if outcome.is_ok() {
             let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             apply_auth_outcome(&mut s, outcome);
-            return 0;
+            return BurstOutcome::Succeeded;
         }
         last_outcome = Some(outcome);
         log_warn!("第 {attempt}/{} 次认证失败", cfg.max_retries);
@@ -469,7 +494,7 @@ fn run_retry_burst(inner: &Arc<Inner>, ac: Option<(&str, &str, &str)>) -> u32 {
         apply_auth_outcome(&mut s, outcome);
     }
     log_error!("连续 {} 次认证失败，进入退避等待", cfg.max_retries);
-    cfg.max_retries
+    BurstOutcome::Failed
 }
 
 fn do_auth(inner: &Arc<Inner>, ac: Option<(&str, &str, &str)>) -> AuthOutcome {
@@ -521,7 +546,6 @@ mod tests {
 
     fn test_inner(cfg: Config) -> Inner {
         Inner {
-            running: AtomicBool::new(cfg.enabled),
             manual_kick: Arc::new(AtomicBool::new(false)),
             reload: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -530,6 +554,43 @@ mod tests {
             cfg_path: Mutex::new(PathBuf::from("/nonexistent")),
             snapshot: Mutex::new(Snapshot::default()),
         }
+    }
+
+    #[test]
+    fn consecutive_failed_bursts_escalate_backoff() {
+        // 回归：跨轮调用 run_retry_burst_with 连续失败必须累计失败轮数，
+        // 使退避从 10s 递增至 600s 封顶，而非卡死在固定值；成功归零，reload 立即中断。
+        let mut cfg = Config::default();
+        cfg.retry_interval = Duration::from_secs(10);
+        cfg.max_retries = 1;
+        let inner = Arc::new(test_inner(cfg.clone()));
+
+        let mut failures = 0u32;
+        for secs in [10, 20, 40, 80, 160, 320, 600, 600] {
+            let r = run_retry_burst_with(&inner, || AuthOutcome::Failed {
+                msg: "bad pass".into(),
+            });
+            assert_eq!(r, BurstOutcome::Failed);
+            failures = next_failures(failures, false);
+            assert_eq!(backoff_delay(&cfg, failures), Duration::from_secs(secs));
+        }
+
+        // 成功后归零
+        let r = run_retry_burst_with(&inner, || AuthOutcome::Success);
+        assert_eq!(r, BurstOutcome::Succeeded);
+        failures = next_failures(failures, true);
+        assert_eq!(failures, 0);
+        assert_eq!(backoff_delay(&cfg, failures), cfg.check_interval);
+
+        // reload 标志触发时立即中断，不发剩余认证
+        inner.reload.store(true, Ordering::SeqCst);
+        let mut called = 0u32;
+        let r = run_retry_burst_with(&inner, || {
+            called += 1;
+            AuthOutcome::Failed { msg: "x".into() }
+        });
+        assert_eq!(r, BurstOutcome::Interrupted);
+        assert_eq!(called, 0);
     }
 
     #[test]
@@ -633,7 +694,8 @@ mod tests {
         let inner = Arc::new(test_inner(Config::default()));
         // 路径不存在时 Config::load 返回默认配置而非报错
         reload_from_disk(&inner).unwrap();
-        assert!(inner.running.load(Ordering::SeqCst));
+        assert!(!inner.shutdown.load(Ordering::SeqCst));
+        assert!(inner.cfg().enabled);
     }
 
     #[test]
@@ -678,24 +740,22 @@ mod tests {
             .unwrap()
         };
 
-        write("0");
+        write("1");
         let mut cfg = Config::default();
         cfg.enabled = true;
         let mut inner = test_inner(cfg);
         inner.cfg_path = Mutex::new(path.clone());
         let inner = Arc::new(inner);
 
-        assert!(inner.running.load(Ordering::SeqCst));
-
-        // enabled=0 → 守护关闭，但进程继续跑（仍检测网络）
         reload_from_disk(&inner).unwrap();
-        assert!(!inner.running.load(Ordering::SeqCst), "enabled=0 应关闭守护");
+        assert!(!inner.shutdown.load(Ordering::SeqCst), "enabled=1 应保持运行");
+        assert!(inner.cfg().enabled);
+
+        // enabled=0 → 触发退出，与 init.d 停止服务语义统一
+        write("0");
+        reload_from_disk(&inner).unwrap();
+        assert!(inner.shutdown.load(Ordering::SeqCst), "enabled=0 应触发退出");
         assert!(!inner.cfg().enabled);
-
-        // 改回 1 → 重新开启，无需重启进程
-        write("1");
-        reload_from_disk(&inner).unwrap();
-        assert!(inner.running.load(Ordering::SeqCst), "enabled=1 应重新开启");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
